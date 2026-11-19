@@ -3290,6 +3290,12 @@ window.__ModuleLoader__.load({
 
       return h('div', { style: { marginBottom: 10 } },
         h('div', { style: { display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          // 加星只能由访问者在 GitHub 上用自己的账号点：这里打开仓库页
+          h('a', {
+            href: REPO, target: '_blank', rel: 'noreferrer',
+            title: t('觉得好用，去 GitHub 点个 Star 支持一下', 'Like it? Give it a star on GitHub'),
+            style: { ...S.btn(), textDecoration: 'none' },
+          }, t('⭐ 给个 Star', '⭐ Star')),
           status ? h('span', { style: { ...S.muted, fontSize: 12, whiteSpace: 'nowrap' } }, status) : null,
           h('button', { type: 'button', style: S.btn(kind, disabled), disabled, onClick }, label),
           needsRestart && canRestart
