@@ -305,6 +305,25 @@ function sendText(res, status, text) {
 
 //#region 状态文件（session.key / admin.json）
 
+/**
+ * 写到同目录临时文件再 rename：写到一半断电或崩溃，原文件仍是完整的旧内容。
+ * admin.json 若被写成半截，loadAdmin 读不出来，而 setup.lock 还在——谁都登录不了。
+ */
+function writeFileAtomic(file, data, mode = 0o600) {
+	const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+	try {
+		fs.writeFileSync(tmp, data, { mode, flag: "wx" });
+		fs.renameSync(tmp, file);
+	} catch (err) {
+		try {
+			fs.rmSync(tmp, { force: true });
+		} catch {
+			/* 临时文件可能根本没建成 */
+		}
+		throw err;
+	}
+}
+
 function ensureStateDir() {
 	fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
 }
@@ -326,7 +345,7 @@ function loadOrCreateSessionKey() {
 		/* fallthrough：重新生成 */
 	}
 	const key = crypto.randomBytes(32);
-	fs.writeFileSync(file, key, { mode: 0o600 });
+	writeFileAtomic(file, key);
 	log("generated new session.key");
 	return key;
 }
@@ -345,11 +364,20 @@ function hashPassword(password, salt) {
 	return crypto.scryptSync(Buffer.from(password, "utf8"), salt, SCRYPT_KEYLEN, SCRYPT_PARAMS);
 }
 
-function verifyAdmin(admin, username, password) {
+const scryptAsync = (password, salt) =>
+	new Promise((resolve, reject) =>
+		crypto.scrypt(Buffer.from(password, "utf8"), salt, SCRYPT_KEYLEN, SCRYPT_PARAMS, (err, key) => (err ? reject(err) : resolve(key))),
+	);
+
+/**
+ * 校验管理员口令。scrypt 放到线程池里算（同步版每次要卡住整个网关几十毫秒，
+ * 一串登录请求就能让所有页面一起变慢）；用户名不对也照算一遍，响应时间不泄露用户名对不对。
+ */
+async function verifyAdmin(admin, username, password) {
+	const salt = admin ? Buffer.from(admin.salt, "hex") : crypto.randomBytes(16);
+	const actual = await scryptAsync(password, salt);
 	if (!admin || admin.username !== username) return false;
-	const salt = Buffer.from(admin.salt, "hex");
 	const expected = Buffer.from(admin.hash, "hex");
-	const actual = hashPassword(password, salt);
 	return expected.byteLength === actual.byteLength && crypto.timingSafeEqual(actual, expected);
 }
 
@@ -504,8 +532,9 @@ function spawnDsh() {
 
 	let scanBuf = "";
 	const scan = (chunk) => {
-		process.stdout.write(chunk); // DSH 输出原样转发到 journal
 		const text = chunk.toString();
+		// DSH 输出转发到 journal，但启动令牌（可直接换到 DSH 会话）不进日志
+		process.stdout.write(text.replace(/([?&]token=)[A-Za-z0-9_-]{16,}/g, "$1<redacted>"));
 		dsh.outputTail = (dsh.outputTail + text).slice(-2048);
 		if (looksLikePortConflict(text)) {
 			dsh.lastError = `${DSH_PORT} 端口被占用（残留或其他 DSH 进程），本进程无法监听：journal 见 EADDRINUSE。处理：sudo ss -ltnp | grep ${DSH_PORT} 查到 PID 后 kill，或 systemctl restart dsh-gate`;
@@ -810,7 +839,7 @@ async function handleLogin(req, res) {
 	const username = String(form.get("username") || "");
 	const password = String(form.get("password") || "");
 	const next = safeNext(form.get("next"));
-	if (!admin || !verifyAdmin(admin, username, password)) {
+	if (!(await verifyAdmin(admin, username, password))) {
 		recordLoginFailure(ip);
 		log(`login failure from ${ip} for ${JSON.stringify(username)}`);
 		sendHtml(res, 200, loginPage({ error: L("用户名或密码错误。", "Wrong username or password."), next, lang, req }));
@@ -1360,7 +1389,7 @@ function persistTrustedHost(domain) {
 		const lines = [`GATE_HOME=${process.env.GATE_HOME || GATE_HOME}`, `DSH_BIN=${process.env.DSH_BIN || DSH_BIN}`];
 		if (process.env.DSH_HOME) lines.push(`DSH_HOME=${process.env.DSH_HOME}`);
 		lines.push(`DSH_TRUSTED_HOST=${domain}`);
-		fs.writeFileSync(path.join(STATE_DIR, "gate.env"), lines.join("\n") + "\n", { mode: 0o600 });
+		writeFileAtomic(path.join(STATE_DIR, "gate.env"), lines.join("\n") + "\n");
 	} catch (err) {
 		log(`warn: persist gate.env failed: ${err.message}`);
 	}
@@ -1369,7 +1398,7 @@ function persistTrustedHost(domain) {
 		const cfg = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
 		cfg.domain = domain;
 		cfg.trustedHost = domain;
-		fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+		writeFileAtomic(cfgFile, JSON.stringify(cfg, null, 2) + "\n");
 	} catch {
 		/* config.json 可选 */
 	}
@@ -1408,6 +1437,35 @@ async function applyDomainChange(domain) {
 	restartDsh(`trusted host changed to ${domain}`);
 }
 
+/** 这台机器的公网 IP：安装时记下的；老版本没记，就看现在或安装时的访问地址是不是 IP */
+function serverPublicIp() {
+	let cfg = {};
+	try {
+		cfg = JSON.parse(fs.readFileSync(path.join(STATE_DIR, "config.json"), "utf8"));
+	} catch {
+		/* 没有 config.json */
+	}
+	const asIp = (h) => (net.isIP(String(h || "")) === 4 ? String(h) : "");
+	return cfg.publicIp || asIp(dshTrustedHost) || asIp(cfg.trustedHost);
+}
+
+/**
+ * 域名切过去之前先查解析：没解析到、或解析到的不是这台机器，就不能切——
+ * 切了新地址打不开，旧地址（IP）也不再服务，只能 SSH 上来修。
+ * 返回 null 表示可以切，否则 { error, ips?, serverIp? }。
+ */
+async function domainDnsProblem(domain) {
+	let ips = [];
+	try {
+		ips = await dns.resolve4(domain);
+	} catch {
+		return { error: "dns_none" };
+	}
+	const serverIp = serverPublicIp();
+	if (serverIp && !ips.includes(serverIp)) return { error: "dns_mismatch", ips, serverIp };
+	return null;
+}
+
 /**
  * 设置页「访问地址」：装好以后再设域名（初始向导没填的话）、换域名，或者改回用 IP。
  * 设域名前先查解析：没解析到这台机器就不切——切了新地址打不开、旧地址也进不去。
@@ -1434,28 +1492,15 @@ async function handleDomain(req, res, user) {
 		return json(400, { error: "bad_request" });
 	}
 	const domain = String(body?.domain ?? "").trim().toLowerCase();
-	let cfg = {};
-	try {
-		cfg = JSON.parse(fs.readFileSync(path.join(STATE_DIR, "config.json"), "utf8"));
-	} catch {
-		/* 没有 config.json */
-	}
-	// 这台机器的公网 IP：安装时记下的；老版本没记，就看现在或安装时的访问地址是不是 IP
-	const asIp = (h) => (net.isIP(String(h || "")) === 4 ? String(h) : "");
-	const serverIp = cfg.publicIp || asIp(dshTrustedHost) || asIp(cfg.trustedHost);
 	let target;
 	if (domain === "") {
+		const serverIp = serverPublicIp();
 		if (!serverIp) return json(400, { error: "no_ip" });
 		target = serverIp;
 	} else {
 		if (!DOMAIN_PATTERN.test(domain)) return json(400, { error: "bad_domain" });
-		let ips = [];
-		try {
-			ips = await dns.resolve4(domain);
-		} catch {
-			return json(400, { error: "dns_none", domain });
-		}
-		if (serverIp && !ips.includes(serverIp)) return json(400, { error: "dns_mismatch", domain, ips, serverIp });
+		const problem = await domainDnsProblem(domain);
+		if (problem) return json(400, { ...problem, domain });
 		target = domain;
 	}
 	if (target === dshTrustedHost) return json(200, { ok: true, unchanged: true, url: `https://${target}/` });
@@ -1499,7 +1544,7 @@ async function handlePassword(req, res, user) {
 	const next = typeof body?.next === "string" ? body.next : "";
 	const admin = loadAdmin();
 	if (!admin || admin.username !== user) return json(409, { error: "admin_changed" });
-	if (!verifyAdmin(admin, admin.username, current)) {
+	if (!(await verifyAdmin(admin, admin.username, current))) {
 		recordLoginFailure(ip);
 		log(`password change rejected (wrong current password) from ${ip} for ${JSON.stringify(user)}`);
 		return json(400, { error: "wrong_current" });
@@ -1524,7 +1569,7 @@ function writeAdminRecord(username, password) {
 		scrypt: SCRYPT_PARAMS,
 		createdAt: Date.now(),
 	};
-	fs.writeFileSync(adminPath(), JSON.stringify(record, null, 2), { mode: 0o600 });
+	writeFileAtomic(adminPath(), JSON.stringify(record, null, 2));
 }
 
 /** 以 DSH 子命令运行（如 `plugin --profile web add <pkg>`），返回 { code, stdout, stderr }。 */
@@ -1811,6 +1856,18 @@ async function handleSetup(req, res) {
 	if (password.length < 12) return redisplay(L("密码至少 12 位。", "The password needs at least 12 characters."));
 	if (password !== password2) return redisplay(L("两次输入的密码不一致。", "The two passwords do not match."));
 	if (domain && !DOMAIN_PATTERN.test(domain)) return redisplay(L("域名格式不合法。", "That domain is not valid."));
+	if (domain && domain !== dshTrustedHost) {
+		// 和设置页改域名同一道检查：没解析到这台机器就不切，免得把自己关在门外
+		const problem = await domainDnsProblem(domain);
+		if (problem && problem.error === "dns_none") {
+			return redisplay(L(`域名 ${domain} 还查不到解析记录。先把它的 A 记录指向这台服务器，等解析生效后再提交；也可以先留空，装好后在「设置 → VPS 部署」里再设。`,
+				`${domain} does not resolve yet. Point its A record at this server and submit again once it resolves — or leave it empty and set it later under Settings → VPS Deploy.`));
+		}
+		if (problem) {
+			return redisplay(L(`域名 ${domain} 解析到的是 ${problem.ips.join("、")}，不是这台服务器（${problem.serverIp}）。改好 A 记录再提交，或先留空。`,
+				`${domain} resolves to ${problem.ips.join(", ")}, not this server (${problem.serverIp}). Fix the A record and submit again, or leave it empty for now.`));
+		}
+	}
 
 	log(`setup submitted from ${ip} (username=${username}, domain=${domain || "(unchanged)"}, apiKey=${apiKey ? "yes" : "no"})`);
 	writeAdminRecord(username, password);
@@ -1843,7 +1900,7 @@ async function handleSetup(req, res) {
 		}
 	}
 
-	fs.writeFileSync(setupLockPath(), JSON.stringify({ completedAt: Date.now(), username }, null, 2), { mode: 0o600 });
+	writeFileAtomic(setupLockPath(), JSON.stringify({ completedAt: Date.now(), username }, null, 2));
 	clearSetupToken();
 	log("setup completed; wizard locked");
 
@@ -1853,7 +1910,19 @@ async function handleSetup(req, res) {
 	}
 
 	if (warnings.length) {
-		sendHtml(res, 200, setupPage({ warnings, username, domain, token, lang, req }));
+		// 向导已经锁上：不能再显示表单（再提交只会得到 404），给出提醒和登录入口
+		const loginUrl = domain && domain !== requestAuthority(req.headers) ? `https://${domain}/login` : "/login";
+		sendHtml(
+			res,
+			200,
+			`<!doctype html><html lang="${lang === "zh" ? "zh-CN" : "en"}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>dsh-vps · ${L("设置完成", "Setup complete")}</title>
+<body style="background:#0b0e14;color:#dbe2ea;font:15px/1.6 system-ui;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0">
+<div style="max-width:420px;margin:16px;padding:32px;border:1px solid #1f2733;border-radius:12px;background:#11161f">
+<h2 style="margin-top:0">${L("设置完成", "Setup complete")}</h2>
+${warnings.map((w) => `<p style="padding:8px 10px;border-radius:8px;background:#2a2112;color:#fbbf24;font-size:13px">${esc(w)}</p>`).join("")}
+<p><a href="${esc(loginUrl)}" style="color:#60a5fa">${L("去登录", "Sign in")}</a></p>
+</div></body>`,
+		);
 		return;
 	}
 	if (domain && domain !== requestAuthority(req.headers)) {
@@ -2194,16 +2263,7 @@ function setAdminCli(argv) {
 		console.error("password must be at least 12 characters");
 		process.exit(2);
 	}
-	ensureStateDir();
-	const salt = crypto.randomBytes(16);
-	const record = {
-		username,
-		salt: salt.toString("hex"),
-		hash: hashPassword(password, salt).toString("hex"),
-		scrypt: SCRYPT_PARAMS,
-		createdAt: Date.now(),
-	};
-	fs.writeFileSync(adminPath(), JSON.stringify(record, null, 2), { mode: 0o600 });
+	writeAdminRecord(username, password);
 	console.log(`admin "${username}" written to ${adminPath()}`);
 }
 

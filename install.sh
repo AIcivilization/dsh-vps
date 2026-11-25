@@ -96,6 +96,20 @@ fetch_file() { # $1=仓库内相对路径 $2=目标路径
 }
 
 export DEBIAN_FRONTEND=noninteractive
+
+# 往 state/（属主 dsh）里写文件。重装时 state/ 里可能已有 dsh 放好的符号链接（DSH 里的 AI
+# 执行命令就是 dsh 身份）：直接 `>`、chown 会顺着链接改写系统文件并交给 dsh。
+# 先写到 root 自己的 var/，设好属主权限再 rename 过去——rename 只替换目录项，不跟随链接。
+# 与 bin/dsh-vps 的 state_put 同一做法。
+state_put() { # $1=目标路径；内容从 stdin 读；属主 dsh、权限 600
+	local dst="$1" tmp
+	install -d -m 700 -o root -g root "$INSTALL_ROOT/var"
+	tmp=$(mktemp "$INSTALL_ROOT/var/put.XXXXXX")
+	cat >"$tmp"
+	chmod 600 "$tmp"
+	chown "$DSH_USER" "$tmp" 2>/dev/null || true
+	mv -fT "$tmp" "$dst"
+}
 trap 'warn "安装失败（行 ${LINENO}），可用 journalctl -u dsh-gate -n 50 排查服务问题"' ERR
 
 ## endregion
@@ -312,9 +326,7 @@ generate_setup_token() {
 		warn "启动令牌生成失败，向导将不校验令牌"
 		return 0
 	fi
-	printf '%s' "$tok" >"$INSTALL_ROOT/state/setup.token"
-	chown "$DSH_USER" "$INSTALL_ROOT/state/setup.token" 2>/dev/null || true
-	chmod 600 "$INSTALL_ROOT/state/setup.token"
+	printf '%s' "$tok" | state_put "$INSTALL_ROOT/state/setup.token"
 	SETUP_TOKEN="$tok"
 	log "已生成一次性启动令牌"
 }
@@ -335,6 +347,7 @@ step5_gate() {
 	dsh-vps ownshost on || warn "ownsHost 补丁未生效，稍后可手动运行: sudo dsh-vps ownshost on"
 	mkdir -p "$INSTALL_ROOT/state"
 	chmod 700 "$INSTALL_ROOT/state"
+	# state_put 要把文件交给 dsh：用户此时必须已存在（步骤 4 建的）
 	generate_setup_token
 }
 
@@ -434,29 +447,13 @@ resolve_trusted_host() {
 	fi
 }
 
-step7_systemd() {
-	log "步骤 7/9：systemd 服务"
-	mkdir -p "$INSTALL_ROOT/state" "$INSTALL_ROOT/backups"
-
-	local trusted="$TRUSTED_HOST"
-	local cfg_domain="$CFG_DOMAIN"
-
-	# gate.env：集中管理运行环境变量（0600 属主 dsh，M3 向导改域名后重写并 restart 即可）
-	cat >"$INSTALL_ROOT/state/gate.env" <<EOF
-GATE_HOME=$INSTALL_ROOT
-DSH_BIN=$INSTALL_ROOT/dsh/current/node_modules/@deepseek-ai/dsh/lib/bin.js
-DSH_HOME=$DSH_HOME_DIR
-DSH_TRUSTED_HOST=$trusted
-EOF
-	chmod 600 "$INSTALL_ROOT/state/gate.env"
-	chown "$DSH_USER" "$INSTALL_ROOT/state/gate.env"
-
-	# config.json：安装元数据
-	cat >"$INSTALL_ROOT/state/config.json" <<EOF
+# config.json：安装元数据（健康自检退回已验证版本时会再写一次）
+write_config_json() {
+	state_put "$INSTALL_ROOT/state/config.json" <<EOF
 {
   "dshVersion": "$DSH_VERSION",
-  "domain": "$cfg_domain",
-  "trustedHost": "$trusted",
+  "domain": "$CFG_DOMAIN",
+  "trustedHost": "$TRUSTED_HOST",
   "publicIp": "$PUBLIC_IP",
   "gatePort": $GATE_PORT,
   "dshPort": $DSH_PORT,
@@ -464,9 +461,26 @@ EOF
   "installedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 EOF
-	chmod 600 "$INSTALL_ROOT/state/config.json"
-	chown "$DSH_USER" "$INSTALL_ROOT/state/config.json"
-	chown "$DSH_USER" "$INSTALL_ROOT/state" "$INSTALL_ROOT/backups"
+}
+
+step7_systemd() {
+	log "步骤 7/9：systemd 服务"
+	mkdir -p "$INSTALL_ROOT/state"
+	# 备份里有管理员口令散列与会话密钥：归 root（老版本给了 dsh，这里收回）
+	install -d -m 700 -o root -g root "$INSTALL_ROOT/backups"
+
+	local trusted="$TRUSTED_HOST"
+
+	# gate.env：集中管理运行环境变量（0600 属主 dsh，M3 向导改域名后重写并 restart 即可）
+	state_put "$INSTALL_ROOT/state/gate.env" <<EOF
+GATE_HOME=$INSTALL_ROOT
+DSH_BIN=$INSTALL_ROOT/dsh/current/node_modules/@deepseek-ai/dsh/lib/bin.js
+DSH_HOME=$DSH_HOME_DIR
+DSH_TRUSTED_HOST=$trusted
+EOF
+
+	write_config_json
+	chown "$DSH_USER" "$INSTALL_ROOT/state"
 	chmod 700 "$INSTALL_ROOT/state"
 
 	# systemd unit（模板替换 node 路径）
@@ -532,7 +546,7 @@ step9_verify() {
 		if install_dsh_version "$DSH_VERIFIED"; then
 			DSH_VERSION="$DSH_VERIFIED"
 			DSH_PICKED_BY="已验证版本（最新版启动失败后退回）"
-			sed -i "s/\"dshVersion\": *\"[^\"]*\"/\"dshVersion\": \"$DSH_VERSION\"/" "$INSTALL_ROOT/state/config.json" || true
+			write_config_json || true
 			ln -sfn "$DSH_VERSION" "$INSTALL_ROOT/dsh/current"
 			dsh-vps ownshost on >/dev/null 2>&1 || true
 			systemctl restart dsh-gate

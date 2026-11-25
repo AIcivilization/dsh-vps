@@ -36,7 +36,9 @@ VERSIONS_URL="${DSHVPS_VERSIONS_URL:-$RAW_BASE/versions.json}"
 # 同日 03:46 的 cordis 系列新版本同样与 rc.2 不兼容（HMR 服务缺失致启动崩溃），故取 03:40。
 # 升级 latest_verified 时必须同步推后这个值。
 DEFAULT_RESOLVE_BEFORE="${DSHVPS_RESOLVE_BEFORE:-2026-09-24T08:20:00Z}"
-VERSIONS_CACHE="$ROOT/state/versions.cache.json"
+# root 自己的数据（版本缓存、写文件用的暂存区、隧道密钥）：目录属主 root、700，dsh 进不去
+VAR_DIR="$ROOT/var"
+VERSIONS_CACHE="$VAR_DIR/versions.cache.json"
 NPM_REGISTRY="${DSHVPS_NPM_REGISTRY:-}"
 # 新版本发布满多少小时才升级（--latest / 页面一键升级）：上游常见「主包先发、子包晚几小时补齐」
 UPGRADE_COOLDOWN_HOURS="${DSHVPS_UPGRADE_COOLDOWN_HOURS:-12}"
@@ -53,29 +55,56 @@ require_root() { [[ $EUID -eq 0 ]] || die "需要 root（sudo dsh-vps $*）"; }
 
 current_version() { readlink "$ROOT/dsh/current" 2>/dev/null || echo "(未安装)"; }
 
+# state/ 的属主是 dsh（gate 的运行身份），而 DSH 里的 AI 执行命令时也是 dsh。
+# root 往 state/ 写文件时，dsh 可能事先在那里放好一个指向系统文件的符号链接：
+# 直接 `>` 会顺着链接改写系统文件，再 chown 就把系统文件交给了 dsh——等于送出 root。
+# 所以一律先写到 root 自己的 var/（dsh 碰不到），设好属主权限，再 rename 过去：
+# rename 替换的是目录项本身，目标是符号链接也只是把链接换掉，不会跟随。
+var_dir() {
+	install -d -m 700 -o root -g root "$VAR_DIR"
+	printf '%s' "$VAR_DIR"
+}
+
+state_put() { # $1=state/ 里的目标路径 $2=属主（默认 state/ 的属主）；内容从 stdin 读
+	local dst="$1" owner="${2:-}" tmp
+	[[ -n "$owner" ]] || owner=$(stat -c %U "$ROOT/state" 2>/dev/null || echo dsh)
+	tmp=$(mktemp "$(var_dir)/put.XXXXXX")
+	cat >"$tmp"
+	chmod 600 "$tmp"
+	chown "$owner" "$tmp" 2>/dev/null || true
+	mv -fT "$tmp" "$dst"
+}
+
 ## region: backup
 
 cmd_backup() {
 	require_root
-	mkdir -p "$ROOT/backups"
-	local ts="$ROOT/backups/dsh-vps-$(date +%Y%m%d-%H%M%S).tar.gz"
+	# 备份里有管理员口令散列与会话密钥：目录归 root、700（老版本建成了 dsh 所有，这里收回）
+	install -d -m 700 -o root -g root "$ROOT/backups"
+	local ts="$ROOT/backups/dsh-vps-$(date +%Y%m%d-%H%M%S).tar.gz" tmp
+	tmp=$(mktemp "$(var_dir)/backup.XXXXXX")
 	# DSH 运行中仍在写文件：GNU tar 遇到"读取期间文件有变化"返回 1，归档本身完整，只告警；
 	# 返回 2 才是真失败
 	local rc=0
-	tar -czf "$ts" -C / "${DSH_HOME_DIR#/}" "${ROOT#/}/state" 2>/dev/null || rc=$?
+	tar -czf "$tmp" -C / "${DSH_HOME_DIR#/}" "${ROOT#/}/state" 2>/dev/null || rc=$?
 	if [[ $rc -eq 1 ]]; then
 		warn "部分文件在备份期间有变动（DSH 运行中属正常），备份仍可用"
 	elif [[ $rc -ne 0 ]]; then
+		rm -f "$tmp"
 		die "备份失败（tar 返回 $rc）"
 	fi
-	chmod 600 "$ts"
+	chmod 600 "$tmp"
+	mv -fT "$tmp" "$ts"
 	log "备份完成: $ts"
 	# 保留最近 3 份。写成 if：`[[ ]] && ...` 作为函数最后一行时，条件不成立会让函数返回 1，
 	# 调用方在 set -e 下直接静默退出——首次升级（备份不足 4 份）就曾因此在备份后中止
-	local old
+	local old f
 	old=$(ls -1t "$ROOT"/backups/dsh-vps-*.tar.gz 2>/dev/null | tail -n +4 || true)
 	if [[ -n "$old" ]]; then
-		rm -f $old
+		# 逐行、加引号删：文件名里有空格也不会被拆成别的参数
+		while IFS= read -r f; do
+			[[ -n "$f" ]] && rm -f -- "$f"
+		done <<<"$old"
 		log "已清理旧备份"
 	fi
 }
@@ -166,7 +195,8 @@ cmd_status() {
 		local age=$(( $(date +%s) - $(stat -c %Y "$VERSIONS_CACHE" 2>/dev/null || echo 0) ))
 		[[ $age -lt 86400 ]] && cache_ok=1
 	fi
-	if [[ $cache_ok -eq 0 ]]; then
+	if [[ $cache_ok -eq 0 && $EUID -eq 0 ]]; then
+		var_dir >/dev/null
 		curl -fsSL --max-time 8 "$VERSIONS_URL" -o "$VERSIONS_CACHE.tmp" 2>/dev/null \
 			&& mv "$VERSIONS_CACHE.tmp" "$VERSIONS_CACHE" || rm -f "$VERSIONS_CACHE.tmp"
 	fi
@@ -389,11 +419,7 @@ new_setup_token() {
 	fi
 	mkdir -p "$ROOT/state"
 	chmod 700 "$ROOT/state"
-	printf '%s' "$tok" >"$ROOT/state/setup.token"
-	local owner
-	owner=$(stat -c %U "$ROOT/state" 2>/dev/null || echo dsh)
-	chown "$owner" "$ROOT/state/setup.token" 2>/dev/null || true
-	chmod 600 "$ROOT/state/setup.token"
+	printf '%s' "$tok" | state_put "$ROOT/state/setup.token"
 	SETUP_TOKEN="$tok"
 }
 
@@ -586,7 +612,8 @@ cmd_ownshost() {
 VPN_IF="wg0"
 VPN_SUBNET_DEFAULT="10.7.0.0/24"
 VPN_PORT_DEFAULT=51820
-VPN_DIR="$ROOT/state/vpn"     # 服务端密钥 + 每台设备的记录与客户端配置
+VPN_DIR="$VAR_DIR/vpn"        # 服务端密钥 + 每台设备的记录与客户端配置（root 所有，dsh 碰不到）
+VPN_DIR_OLD="$ROOT/state/vpn" # 老版本放在 state/ 下（dsh 可写），用到时迁过来
 VPN_ENV="$ROOT/state/vpn.env" # DSHVPS_VPN=on|off / DSHVPS_VPN_SUBNET
 WG_DIR="/etc/wireguard"
 WG_CONF="$WG_DIR/$VPN_IF.conf"
@@ -616,12 +643,18 @@ vpn_listen_port() {
 vpn_state_owner() { stat -c %U "$ROOT/state" 2>/dev/null || echo dsh; }
 
 vpn_set_mode() { # $1=on|off
-	local mode="$1" owner
-	owner=$(vpn_state_owner)
+	local mode="$1"
 	mkdir -p "$ROOT/state"
-	printf 'DSHVPS_VPN=%s\nDSHVPS_VPN_SUBNET=%s\n' "$mode" "$(vpn_subnet)" >"$VPN_ENV"
-	chown "$owner" "$VPN_ENV" 2>/dev/null || true
-	chmod 600 "$VPN_ENV"
+	printf 'DSHVPS_VPN=%s\nDSHVPS_VPN_SUBNET=%s\n' "$mode" "$(vpn_subnet)" | state_put "$VPN_ENV" "$(vpn_state_owner)"
+}
+
+# 隧道密钥目录：只用 root 自己的 var/vpn；老位置是 root 建的真目录就搬过来
+vpn_dir_ready() {
+	var_dir >/dev/null
+	if [[ ! -e "$VPN_DIR" && -d "$VPN_DIR_OLD" && ! -L "$VPN_DIR_OLD" && "$(stat -c %u "$VPN_DIR_OLD")" == 0 ]]; then
+		mv -T "$VPN_DIR_OLD" "$VPN_DIR" && log "隧道密钥已迁到 $VPN_DIR"
+	fi
+	install -d -m 700 -o root -g root "$VPN_DIR" "$VPN_DIR/peers"
 }
 
 site_block_js() {
@@ -735,14 +768,14 @@ cmd_vpn_add() {
 	local name="${1:-}"
 	[[ -n "$name" ]] || die "用法: sudo dsh-vps vpn add <设备名>   例：sudo dsh-vps vpn add macbook"
 	[[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "设备名只能用字母、数字、-、_：$name"
-	[[ -d "$VPN_DIR" ]] || die "尚未初始化隧道：sudo dsh-vps vpn setup"
+	[[ -d "$VPN_DIR" || -d "$VPN_DIR_OLD" ]] || die "尚未初始化隧道：sudo dsh-vps vpn setup"
+	vpn_dir_ready
 	[[ -f "$VPN_DIR/peers/$name.env" ]] && die "设备已存在：${name}（先 sudo dsh-vps vpn revoke ${name}）"
 
 	local srv_pub ip priv pub
 	srv_pub=$(tr -d '[:space:]' <"$VPN_DIR/server.pub")
 	ip=$(vpn_next_ip)
-	mkdir -p "$VPN_DIR/peers"
-	chmod 700 "$VPN_DIR" "$VPN_DIR/peers"
+	vpn_dir_ready
 	priv=$(wg genkey)
 	pub=$(printf '%s' "$priv" | wg pubkey)
 
@@ -846,8 +879,7 @@ cmd_vpn_setup() {
 		apt-get install -y wireguard >/dev/null || die "WireGuard 安装失败"
 	fi
 
-	mkdir -p "$VPN_DIR/peers"
-	chmod 700 "$VPN_DIR" "$VPN_DIR/peers"
+	vpn_dir_ready
 
 	# 服务端密钥只生成一次：重跑 setup 不换密钥，已签发的设备不受影响
 	if [[ ! -f "$VPN_DIR/server.key" ]]; then
@@ -911,6 +943,8 @@ EOF
 cmd_vpn() {
 	local sub="${1:-status}"
 	shift || true
+	# root 跑任何隧道动作前，先把老位置的密钥迁到 var/vpn
+	if [[ $EUID -eq 0 && ( -d "$VPN_DIR" || -d "$VPN_DIR_OLD" ) ]]; then vpn_dir_ready; fi
 	case "$sub" in
 	setup) cmd_vpn_setup "$@" ;;
 	add) cmd_vpn_add "$@" ;;
@@ -1006,28 +1040,25 @@ UNIT
 }
 
 write_upgrade_status() { # $1=state $2=from $3=to
-	local owner
-	owner=$(stat -c %U "$ROOT/state" 2>/dev/null || echo dsh)
-	printf '{"state":"%s","from":"%s","to":"%s","at":%s}\n' "$1" "$2" "$3" "$(date +%s)000" >"$UPGRADE_STATUS"
-	chown "$owner" "$UPGRADE_STATUS" 2>/dev/null || true
-	chmod 600 "$UPGRADE_STATUS"
+	printf '{"state":"%s","from":"%s","to":"%s","at":%s}\n' "$1" "$2" "$3" "$(date +%s)000" | state_put "$UPGRADE_STATUS"
 }
 
 cmd_upgrade_run() {
 	require_root
-	# 先删请求文件：path 单元在文件仍存在时会再次触发
-	[[ -f "$UPGRADE_REQUEST" ]] || exit 0
-	rm -f "$UPGRADE_REQUEST"
-	local from to rc=0 owner
+	# 先删请求文件：path 单元在文件仍存在时会再次触发。它在 dsh 可写的 state/ 里，
+	# 可能被换成目录或链接：不管是什么都删掉（rm 不跟随链接）
+	[[ -e "$UPGRADE_REQUEST" || -L "$UPGRADE_REQUEST" ]] || exit 0
+	rm -rf -- "$UPGRADE_REQUEST"
+	local from to rc=0 logf
 	from=$(current_version)
 	write_upgrade_status running "$from" ""
-	owner=$(stat -c %U "$ROOT/state" 2>/dev/null || echo dsh)
-	: >"$UPGRADE_LOG"
-	chown "$owner" "$UPGRADE_LOG" 2>/dev/null || true
-	chmod 600 "$UPGRADE_LOG"
+	# 日志先写在 root 自己的 var/ 里，结束后再整份放进 state/（理由见 state_put）
+	logf=$(mktemp "$(var_dir)/upgrade-log.XXXXXX")
 	# 独立进程执行：写在 `|| rc=$?` 里的函数/子 shell 会让 set -e 失效，出错也不停
-	"$ROOT/bin/dsh-vps" upgrade --latest --yes >>"$UPGRADE_LOG" 2>&1 || rc=$?
-	[[ $rc -eq 0 ]] || printf '[dsh-vps] 升级进程退出码 %s（原因见上一行）\n' "$rc" >>"$UPGRADE_LOG"
+	"$ROOT/bin/dsh-vps" upgrade --latest --yes >>"$logf" 2>&1 || rc=$?
+	[[ $rc -eq 0 ]] || printf '[dsh-vps] 升级进程退出码 %s（原因见上一行）\n' "$rc" >>"$logf"
+	state_put "$UPGRADE_LOG" <"$logf"
+	rm -f "$logf"
 	to=$(current_version)
 	if [[ $rc -eq 0 ]]; then
 		write_upgrade_status success "$from" "$to"

@@ -134,7 +134,18 @@ log "步骤 4/6：移除 Caddy 站点块"
 if [[ -f "$CADDY_SITE_FILE" ]]; then
 	rm -f "$CADDY_SITE_FILE"
 fi
-if [[ -f "$CADDYFILE" ]] && grep -qF "import $CADDY_SITE_FILE" "$CADDYFILE"; then
+# 同机别的产品（比如 vpssh）在主 Caddyfile 里加的 import 行：install.sh 重写时保留了它们，
+# 卸载也必须保留，否则卸掉 dsh-vps 别的网站就跟着从 Caddy 里消失了
+others=""
+if [[ -f "$CADDYFILE" ]]; then
+	others=$(grep -E '^(import /etc/caddy/|# vpssh：)' "$CADDYFILE" | grep -vxF "import $CADDY_SITE_FILE" || true)
+fi
+if [[ -f "$CADDYFILE" ]] && grep -qF "import $CADDY_SITE_FILE" "$CADDYFILE" && [[ -n "$others" ]]; then
+	# 只去掉本产品那一行，其余原样留下
+	grep -vxF "import $CADDY_SITE_FILE" "$CADDYFILE" >"$CADDYFILE.dshvps-tmp" && mv -f "$CADDYFILE.dshvps-tmp" "$CADDYFILE" \
+		&& log "已从 Caddyfile 去掉本产品的 import，保留同机其他网站" \
+		|| warn "Caddyfile 修改失败，请手工去掉其中的 import $CADDY_SITE_FILE"
+elif [[ -f "$CADDYFILE" ]] && grep -qF "import $CADDY_SITE_FILE" "$CADDYFILE"; then
 	# install.sh 覆盖前留下的原文件（Caddyfile.bak.<时间戳>）：取最新一份不含本产品 import 的还原；
 	# 没有则换成占位文件，避免 Caddy 因 import 缺失而启动失败。
 	orig=""

@@ -32,6 +32,16 @@ jobs:
           fi
           echo "发布 dsh-vps@$pkg_version"
 
+      # 语法检查：坏掉的脚本不能发出去（install.sh 与 gate 会被所有新装的服务器直接拉取）
+      - name: 语法检查
+        run: |
+          for f in gate/server.js gate/site-block.js plugin/client.js plugin/*.mjs scripts/*.mjs; do
+            node --check "$f"
+          done
+          bash -n install.sh
+          bash -n uninstall.sh
+          bash -n bin/dsh-vps
+
       - name: 检查打包内容
         run: npm pack --dry-run
 

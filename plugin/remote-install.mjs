@@ -96,8 +96,10 @@ export function remoteScript(opts) {
     'if command -v curl >/dev/null 2>&1; then FETCH="curl -fsSL"; elif command -v wget >/dev/null 2>&1; then FETCH="wget -qO-"; else echo "DSHVPS_ERR=no_fetch"; exit 4; fi',
     `L=${log}`,
     '$SUDO rm -f "$L"',
-    // 后台独立运行：SSH 断开不影响安装/卸载；结束时在日志末尾写退出码
-    `$SUDO nohup setsid sh -c 'L="$1"; F="$2"; U="$3"; shift 3; { $F "$U" | bash -s -- "$@"; echo "DSHVPS_EXIT=$?"; } >>"$L" 2>&1' dshvps "$L" "$FETCH" '${script}' ${quoted} </dev/null >/dev/null 2>&1 &`,
+    // 后台独立运行：SSH 断开不影响安装/卸载；结束时在日志末尾写退出码。
+    // 脚本先完整下载到临时文件再执行：直接 `curl | bash` 时下载失败 bash 读到空输入、退出码 0，
+    // 界面会把「什么都没装」报成成功；脚本里的命令也可能误读管道里剩下的脚本内容
+    `$SUDO nohup setsid sh -c 'L="$1"; F="$2"; U="$3"; shift 3; { T=$(mktemp) && $F "$U" >"$T" && [ -s "$T" ] && bash "$T" "$@"; R=$?; rm -f "$T"; echo "DSHVPS_EXIT=$R"; } >>"$L" 2>&1' dshvps "$L" "$FETCH" '${script}' ${quoted} </dev/null >/dev/null 2>&1 &`,
     'P=$!',
     'for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$L" ] && break; sleep 1; done',
     'echo "DSHVPS_STARTED"',
