@@ -306,6 +306,9 @@ step4_user() {
 	if ! id "$DSH_USER" >/dev/null 2>&1; then
 		useradd --system --shell /usr/sbin/nologin --home-dir /home/dsh --create-home "$DSH_USER"
 	fi
+	# /home/dsh 归 dsh：重装时 .dsh 可能已被换成指向系统目录的链接，下面的 chmod 会顺着链接
+	# 把那个目录改成 700（比如 /etc），整台机器就坏了
+	[[ -L "$DSH_HOME_DIR" ]] && die "$DSH_HOME_DIR 是一个符号链接，拒绝继续（正常安装不会出现，请检查这台机器）"
 	mkdir -p "$DSH_HOME_DIR"
 	chown -R "$DSH_USER" "$DSH_HOME_DIR"
 	chmod 700 "$DSH_HOME_DIR"

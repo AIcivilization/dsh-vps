@@ -779,8 +779,12 @@ ${repoLink()}
 </html>`;
 }
 
+/**
+ * 登录后跳回的地址只能是本站路径。浏览器把反斜杠当成斜杠：`/\evil.com` 会被解析成
+ * `//evil.com`（跳到外站），所以反斜杠和控制字符一律不收。
+ */
 function safeNext(value) {
-	return typeof value === "string" && /^\/(?!\/)/.test(value) && value.length <= 2048 ? value : "/";
+	return typeof value === "string" && /^\/(?![\/\\])/.test(value) && !/[\\\x00-\x1f\x7f]/.test(value) && value.length <= 2048 ? value : "/";
 }
 
 function readBody(req, limit) {
@@ -864,10 +868,16 @@ function handleLogout(req, res) {
 	res.end();
 }
 
-/** 直连回环的请求：dsh-vps CLI、install.sh 的健康检查都走这条路。 */
+/**
+ * 本机直连的请求：dsh-vps CLI、install.sh 的健康检查都走这条路。
+ * 只看对端地址不够——公网请求经 Caddy 转发过来，对端同样是 127.0.0.1。
+ * Caddy 转发时一定带 X-Forwarded-For（站点块里显式设置），本机直连不会带。
+ */
 function isLoopbackRequest(req) {
 	const ip = req.socket.remoteAddress || "";
-	return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+	if (ip !== "127.0.0.1" && ip !== "::1" && ip !== "::ffff:127.0.0.1") return false;
+	const h = req.headers;
+	return h["x-forwarded-for"] === void 0 && h["x-forwarded-host"] === void 0 && h["x-forwarded-proto"] === void 0 && h.forwarded === void 0 && h.via === void 0;
 }
 
 function handleSelfcheckGuarded(req, res) {
@@ -1195,6 +1205,21 @@ function handleUpgrade(req, socket, head) {
 		socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
 		socket.destroy();
 		return;
+	}
+	// 跨站 WebSocket 劫持：别的网站的页面不能借浏览器里的登录态连进来（DSH 自己也查，这里先挡一道）
+	const origin = req.headers.origin;
+	if (origin !== void 0) {
+		let same = false;
+		try {
+			same = new URL(origin).host === requestAuthority(req.headers);
+		} catch {
+			/* 非法 Origin */
+		}
+		if (!same) {
+			socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+			socket.destroy();
+			return;
+		}
 	}
 	if (!dsh.cookie) {
 		socket.write("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
