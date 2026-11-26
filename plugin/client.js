@@ -2833,6 +2833,187 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    // ——————————————————————— 兼容「仅限本机」的插件（网关开关，默认关闭） ———————————————————————
+
+    const SENSITIVE_RE = /ssh|terminal|shell|exec|console|终端|命令/i
+
+    async function loopbackApi(method, body) {
+      const res = await fetch('/gate/loopback', {
+        method,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: body ? { 'content-type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(20_000),
+      })
+      let data = {}
+      try {
+        data = await res.json()
+      } catch {
+        // 非 JSON
+      }
+      if (!res.ok) {
+        const err = new Error(data.error || `HTTP ${res.status}`)
+        err.code = data.error
+        err.detail = data.detail
+        throw err
+      }
+      return data
+    }
+
+    /** 一个已放行的插件：可折叠的小卡片 */
+    function LoopbackEntry({ entry, defaultOpen, onRemove, busy }) {
+      const [open, setOpen] = useState(defaultOpen)
+      const sensitive = SENSITIVE_RE.test(`${entry.name} ${entry.prefixes.join(' ')}`)
+      return h('div', { style: { border: line, borderRadius: 6, marginTop: 6 } },
+        h('div', {
+          style: { ...S.spread, padding: '6px 10px', cursor: 'pointer' },
+          onClick: () => setOpen(!open),
+        },
+          h('div', { style: { ...S.row, minWidth: 0 } },
+            h('span', { style: { opacity: 0.6, width: 10 } }, open ? '▾' : '▸'),
+            h('span', { style: { fontWeight: 600, wordBreak: 'break-all' } }, entry.name),
+            h('span', { style: { ...S.muted, fontSize: 12 } }, t(`${entry.prefixes.length} 个接口前缀`, `${entry.prefixes.length} path prefix${entry.prefixes.length > 1 ? 'es' : ''}`)),
+            sensitive ? h('span', { style: S.badge('danger') }, t('可执行命令', 'can run commands')) : null),
+          h('button', {
+            type: 'button', style: S.btn(null, busy), disabled: busy,
+            onClick: (e) => { e.stopPropagation(); onRemove() },
+          }, t('移除', 'Remove'))),
+        open
+          ? h('div', { style: { padding: '0 10px 8px 28px' } },
+            entry.prefixes.map((p) => h('div', { key: p, style: { ...S.code, wordBreak: 'break-all' } }, `${p}/…`)))
+          : null)
+    }
+
+    function LoopbackCard() {
+      const [cfg, setCfg] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState(null)
+      const [adding, setAdding] = useState(false)
+      const [form, setForm] = useState({ name: '', prefixes: '' })
+
+      const load = useCallback(async () => {
+        try {
+          setCfg(await loopbackApi('GET'))
+        } catch {
+          setCfg(false) // 旧版网关没有这个接口：不显示卡片
+        }
+      }, [])
+      useEffect(() => { load() }, [load])
+
+      const messages = {
+        reserved_prefix: t('这个前缀覆盖了网关或 DSH 本体，不能放行：', 'That prefix covers the gateway or DSH itself and cannot be allowed: '),
+        bad_prefix: t('前缀格式不对（以 / 开头，只含字母、数字、. _ ~ @ -）：', 'Invalid prefix (must start with / and use letters, digits, . _ ~ @ -): '),
+        no_prefix: t('至少填一个接口前缀：', 'Enter at least one path prefix: '),
+        too_many: t('放行的插件太多了（最多 30 个）。', 'Too many plugins (at most 30).'),
+        too_many_prefixes: t('一个插件最多 10 个前缀：', 'At most 10 prefixes per plugin: '),
+        cross_origin: t('请求来源不对，请刷新页面再试。', 'Wrong request origin; reload the page and try again.'),
+      }
+
+      async function save(next) {
+        setBusy(true)
+        setError(null)
+        try {
+          setCfg(await loopbackApi('POST', { enabled: next.enabled, entries: next.entries }))
+          return true
+        } catch (err) {
+          setError((messages[err.code] || '') + (err.detail || (messages[err.code] ? '' : err.message)))
+          return false
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      if (cfg === null) return null
+      if (cfg === false) return null
+
+      function toggle() {
+        if (!cfg.enabled && !window.confirm(t(
+          '打开后，网关会把你放行的插件接口改写成「本机请求」，这会绕过这些插件自己的「仅限本机」检查。\n\n网关会先确认请求来自本页面，别的网站发起的请求一律不改写；DSH 本体不受影响。\n\n只放行你信任、确实需要的插件。确认打开？',
+          'When on, the gateway rewrites the plugin paths you allow into local requests, which bypasses those plugins\' own "local only" check.\n\nThe gateway first confirms the request comes from this page; requests started by other sites are never rewritten, and DSH itself is unaffected.\n\nOnly allow plugins you trust and actually need. Turn it on?'))) return
+        save({ ...cfg, enabled: !cfg.enabled })
+      }
+
+      async function add(e) {
+        e.preventDefault()
+        const prefixes = form.prefixes.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean)
+        const name = form.name.trim() || prefixes[0] || ''
+        if (!prefixes.length) return setError(messages.no_prefix + (name || ''))
+        if (SENSITIVE_RE.test(`${name} ${prefixes.join(' ')}`) && !window.confirm(t(
+          `「${name}」看起来能在服务器上执行命令或打开终端。\n\n放行后，只要你在这个浏览器里登录着，本页面就能以本机身份调用它。请确认你信任这个插件。继续放行？`,
+          `"${name}" looks like it can run commands or open a terminal on the server.\n\nOnce allowed, this page can call it as a local request whenever you are signed in in this browser. Make sure you trust this plugin. Allow it?`))) return
+        const ok = await save({ ...cfg, entries: [...cfg.entries, { name, prefixes }] })
+        if (ok) {
+          setAdding(false)
+          setForm({ name: '', prefixes: '' })
+        }
+      }
+
+      const covered = (prefix) => cfg.entries.some((en) => en.prefixes.some((p) => prefix === p || prefix.startsWith(`${p}/`)))
+      const refusals = (cfg.refusals || []).filter((r) => !covered(r.prefix))
+      const input = { width: '100%', boxSizing: 'border-box', border: line, borderRadius: 6, padding: '6px 8px', background: 'transparent', color: 'inherit', fontSize: 13 }
+
+      return h('div', { style: S.card },
+        h('div', { style: S.spread },
+          h('div', { style: S.row },
+            h('span', { style: { ...S.h2, margin: 0 } }, t('兼容「仅限本机」的插件', 'Plugins that only allow local access')),
+            h('span', { style: S.badge(cfg.enabled ? 'accent' : null) }, cfg.enabled ? t('已开启', 'On') : t('已关闭', 'Off'))),
+          h('button', { type: 'button', style: S.btn(cfg.enabled ? null : 'primary', busy), disabled: busy, onClick: toggle },
+            cfg.enabled ? t('关闭', 'Turn off') : t('开启', 'Turn on'))),
+        h('div', { style: { ...S.muted, fontSize: 12, marginTop: 6, lineHeight: 1.6 } },
+          h('div', null, t(
+            '作用：有些插件只允许在服务器本机访问，经网关从浏览器打开时会报 403（loopback-only），比如一些使用统计、SSH、任务看板类插件。开启后，网关会把下面放行的插件接口改写成本机请求，让它们能正常使用。',
+            'What it does: some plugins only accept requests made on the server itself, so through the gateway they fail with 403 (loopback-only) — some usage, SSH and task-board plugins, for example. When on, the gateway rewrites the plugin paths allowed below into local requests so they work.')),
+          h('div', null, t(
+            '代价：这会绕过这些插件自己的「仅限本机」检查。网关会先确认请求来自本页面，别的网站发起的请求一律不改写；DSH 本体的接口不受影响。默认关闭，只放行你信任、确实需要的插件。',
+            'Trade-off: it bypasses those plugins\' own "local only" check. The gateway first confirms the request comes from this page — requests started by other sites are never rewritten — and DSH\'s own endpoints are never touched. Off by default; only allow plugins you trust and actually need.'))),
+
+        h('div', { style: { marginTop: 10, fontSize: 13, fontWeight: 600 } }, t('已放行的插件', 'Allowed plugins')),
+        cfg.entries.length
+          ? cfg.entries.map((en, i) => h(LoopbackEntry, {
+            key: `${en.name}|${en.prefixes.join(',')}`,
+            entry: en,
+            defaultOpen: cfg.entries.length === 1,
+            busy,
+            onRemove: () => save({ ...cfg, entries: cfg.entries.filter((_, j) => j !== i) }),
+          }))
+          : h('div', { style: { ...S.muted, fontSize: 12, marginTop: 4 } }, t('还没有放行任何插件。', 'No plugins allowed yet.')),
+
+        refusals.length
+          ? h('div', { style: { marginTop: 10 } },
+            h('div', { style: { fontSize: 13, fontWeight: 600 } }, t('最近被「仅限本机」拦下的接口', 'Recently refused as "local only"')),
+            refusals.map((r) => h('div', { key: r.prefix, style: { ...S.spread, marginTop: 4 } },
+              h('div', { style: { minWidth: 0 } },
+                h('span', { style: { ...S.code, wordBreak: 'break-all' } }, r.prefix),
+                h('span', { style: { ...S.muted, fontSize: 12, marginLeft: 8 } }, t(`例如 ${r.path}，${r.count} 次`, `e.g. ${r.path}, ${r.count}×`))),
+              h('button', {
+                type: 'button', style: S.btn(), disabled: busy,
+                onClick: () => { setAdding(true); setForm({ name: r.prefix.split('/').filter(Boolean).pop() || r.prefix, prefixes: r.prefix }) },
+              }, t('放行…', 'Allow…')))))
+          : null,
+
+        adding
+          ? h('form', { onSubmit: add, style: { marginTop: 10 } },
+            h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 10 } },
+              h('label', { style: { display: 'block', flex: '1 1 160px', minWidth: 0 } },
+                h('div', { style: { fontSize: 12, opacity: 0.75, marginBottom: 3 } }, t('插件名称', 'Plugin name')),
+                h('input', { style: input, value: form.name, onChange: (e) => setForm({ ...form, name: e.target.value }), placeholder: t('例如 使用统计', 'e.g. Usage stats') })),
+              h('label', { style: { display: 'block', flex: '2 1 240px', minWidth: 0 } },
+                h('div', { style: { fontSize: 12, opacity: 0.75, marginBottom: 3 } }, t('接口前缀（一行一个）', 'Path prefixes (one per line)')),
+                h('textarea', { style: { ...input, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', minHeight: 56, resize: 'vertical' }, value: form.prefixes, onChange: (e) => setForm({ ...form, prefixes: e.target.value }), placeholder: '/api/dsh-usage', spellCheck: false }))),
+            h('div', { style: { ...S.muted, fontSize: 12, marginTop: 6 } }, t(
+              '不知道前缀：先打开那个插件让它报错，上面「最近被拦下的接口」里会出现；或在浏览器开发者工具「网络」里找到报 403 的请求，比如 /api/dsh-usage/overview，取前两段 /api/dsh-usage。',
+              'Not sure of the prefix? Open the plugin so it fails — it then shows up under "Recently refused" above; or find the 403 request in the browser dev tools Network tab, e.g. /api/dsh-usage/overview, and use its first two segments, /api/dsh-usage.')),
+            h('div', { style: { ...S.row, marginTop: 8 } },
+              h('button', { type: 'submit', style: S.btn('primary', busy), disabled: busy }, busy ? t('保存中…', 'Saving…') : t('放行', 'Allow')),
+              h('button', { type: 'button', style: S.btn(), onClick: () => { setAdding(false); setError(null) } }, t('取消', 'Cancel'))))
+          : h('div', { style: { marginTop: 10 } },
+            h('button', { type: 'button', style: S.btn(), onClick: () => { setAdding(true); setError(null) } }, t('添加插件…', 'Add a plugin…'))),
+        cfg.enabled || !cfg.entries.length ? null : h('div', { style: { ...S.muted, fontSize: 12, marginTop: 6 } },
+          t('开关关着：上面放行的插件暂不生效。', 'The switch is off: the plugins above are not in effect yet.')),
+        error ? h('div', { style: S.err }, error) : null)
+    }
+
     function CommandsCard() {
       const rows = [
         ['sudo dsh-vps status', t('服务状态、版本、健康检查', 'services, versions and health')],
@@ -3405,6 +3586,7 @@ window.__ModuleLoader__.load({
             h(HomeScreenCard, { health }),
             h(GatewayCard, { health }),
             h(AccountCard, { health }),
+            h(LoopbackCard),
             h(CommandsCard))
           : h('div', { style: S.card },
             tab === 'uninstall' ? h(UninstallIntro) : h(InstallIntro, { deployed }),

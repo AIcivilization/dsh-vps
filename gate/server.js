@@ -1096,6 +1096,17 @@ function proxyHttp(req, res) {
 	}
 	const cookie = upstreamCookieHeader(req.headers.cookie, authority);
 	if (cookie !== void 0) headers.cookie = cookie;
+	// 已放行的「仅限本机」插件接口：确认出自本站页面后，改写成本机请求（Host / Origin / 会话一起换）。
+	// 核对不过就原样转发，由插件自己的检查决定——不会比不开更松
+	const pathname = (req.url || "/").split("?")[0];
+	const loopbackRewrite = loopbackMatch(pathname) && loopbackSameOrigin(req);
+	if (loopbackRewrite) {
+		headers.host = LOOPBACK_AUTHORITY;
+		if (headers.origin !== void 0) headers.origin = `http://${LOOPBACK_AUTHORITY}`;
+		const loopCookie = upstreamCookieHeader(req.headers.cookie, LOOPBACK_AUTHORITY);
+		if (loopCookie !== void 0) headers.cookie = loopCookie;
+		else delete headers.cookie;
+	}
 	if (MARKET_LOOPBACK && (req.url || "").startsWith(MARKET_PREFIX)) {
 		headers.host = LOOPBACK_AUTHORITY;
 		if (headers.origin !== void 0) headers.origin = `http://${LOOPBACK_AUTHORITY}`;
@@ -1147,6 +1158,16 @@ function proxyHttp(req, res) {
 				return;
 			}
 			res.writeHead(upRes.statusCode || 502, respHeaders);
+			// 插件以「仅限本机」拒绝：看一眼回应正文（只取开头一小段），记下来供设置页一键放行
+			if (upRes.statusCode === 403 && !loopbackRewrite && !encoded) {
+				let sniff = "";
+				upRes.on("data", (c) => {
+					if (sniff.length < 2048) sniff += c.toString("utf8");
+				});
+				upRes.on("end", () => {
+					if (LOOPBACK_REFUSAL_RE.test(sniff)) recordLoopbackRefusal(pathname);
+				});
+			}
 			upRes.pipe(res);
 		},
 	);
@@ -1212,6 +1233,139 @@ function handleMarketRestart(req, res, v1) {
 
 //#endregion
 
+//#region 兼容「仅限本机」的插件（设置页开关，默认关闭）
+//
+// 有些插件（例如 @linxin666/* 一族）给自己的接口加了「仅限本机」检查：对端须是回环、不带
+// 转发头、且 Host 是 127.0.0.1 这类回环地址。经 gate 访问时 Host 是公网域名，于是一律
+// 403 loopback-only。gate 已经确认了这是登录过的管理员本人，可以替这类插件把请求改写成
+// 本机请求——但这会绕过插件自己的那道检查，所以：
+//   - 默认关闭；只对用户在设置页里逐个放行的接口前缀生效，DSH 本体的接口一律不动
+//   - 改写前 gate 自己核对请求来自本站页面（Sec-Fetch-Site / Origin），核对不过就原样转发，
+//     插件自己的检查照常生效（不会比不开更松）
+// 配置在 state/loopback-plugins.json：{ enabled, entries: [{ name, prefixes: [] }] }
+
+const LOOPBACK_MAX_ENTRIES = 30;
+const LOOPBACK_MAX_PREFIXES = 10;
+const LOOPBACK_PREFIX_RE = /^(?:\/[A-Za-z0-9._~@-]+)+$/;
+// 这些前缀覆盖面太大或属于 gate / DSH 本体，不允许放行
+const LOOPBACK_RESERVED = ["/api", "/gate", "/login", "/logout", "/setup", "/dsh-market", "/assets", "/static"];
+
+let loopbackConfig = { enabled: false, entries: [] };
+// 最近被插件以「仅限本机」拒绝的接口：设置页据此一键添加
+const loopbackRefusals = new Map(); // prefix -> { prefix, path, count, lastAt }
+
+function loopbackConfigPath() {
+	return path.join(STATE_DIR, "loopback-plugins.json");
+}
+
+/** 校验一个前缀；返回错误码或 null */
+function loopbackPrefixProblem(prefix) {
+	if (!LOOPBACK_PREFIX_RE.test(prefix) || prefix.length > 200) return "bad_prefix";
+	if (prefix.split("/").includes("..") || prefix.split("/").includes(".")) return "bad_prefix";
+	if (LOOPBACK_RESERVED.some((r) => prefix === r || prefix.startsWith(`${r}/`) && r !== "/api")) return "reserved_prefix";
+	return null;
+}
+
+/** 规整并校验配置；返回 { value } 或 { error, detail } */
+function sanitizeLoopbackConfig(raw) {
+	const enabled = raw?.enabled === true;
+	const list = Array.isArray(raw?.entries) ? raw.entries : [];
+	if (list.length > LOOPBACK_MAX_ENTRIES) return { error: "too_many" };
+	const entries = [];
+	for (const e of list) {
+		const name = String(e?.name ?? "").replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 60);
+		const prefixes = [...new Set((Array.isArray(e?.prefixes) ? e.prefixes : [])
+			.map((x) => String(x ?? "").trim().replace(/\/+$/, ""))
+			.filter(Boolean))];
+		if (!prefixes.length) return { error: "no_prefix", detail: name };
+		if (prefixes.length > LOOPBACK_MAX_PREFIXES) return { error: "too_many_prefixes", detail: name };
+		for (const prefix of prefixes) {
+			const problem = loopbackPrefixProblem(prefix);
+			if (problem) return { error: problem, detail: prefix };
+		}
+		entries.push({ name: name || prefixes[0], prefixes });
+	}
+	return { value: { enabled, entries } };
+}
+
+function loadLoopbackConfig() {
+	try {
+		const checked = sanitizeLoopbackConfig(JSON.parse(fs.readFileSync(loopbackConfigPath(), "utf8")));
+		if (checked.value) loopbackConfig = checked.value;
+		else log(`warn: loopback-plugins.json ignored (${checked.error} ${checked.detail || ""})`);
+	} catch {
+		/* 没有配置文件：保持默认关闭 */
+	}
+}
+
+/** 这条路径是否落在已放行的前缀里（开关关着一律不算） */
+function loopbackMatch(pathname) {
+	if (!loopbackConfig.enabled) return false;
+	return loopbackConfig.entries.some((e) => e.prefixes.some((p) => pathname === p || pathname.startsWith(`${p}/`)));
+}
+
+/**
+ * 请求是否确实出自本站页面。浏览器发的 fetch / WebSocket 都带 Sec-Fetch-Site；
+ * 没有它的老浏览器退而要求同源的 Origin。别的网站诱导浏览器发来的请求一律不算。
+ */
+function loopbackSameOrigin(req) {
+	const origin = req.headers.origin;
+	if (origin !== void 0) {
+		try {
+			if (new URL(origin).host !== requestAuthority(req.headers)) return false;
+		} catch {
+			return false;
+		}
+	}
+	const site = req.headers["sec-fetch-site"];
+	if (site !== void 0) return site === "same-origin";
+	return origin !== void 0;
+}
+
+/** 插件回了「仅限本机」的 403：记下它的前缀，供设置页一键放行 */
+function recordLoopbackRefusal(pathname) {
+	const segs = pathname.split("/").filter(Boolean).slice(0, 2);
+	if (!segs.length) return;
+	const prefix = `/${segs.join("/")}`;
+	if (loopbackPrefixProblem(prefix)) return;
+	const prev = loopbackRefusals.get(prefix);
+	loopbackRefusals.delete(prefix);
+	loopbackRefusals.set(prefix, { prefix, path: pathname.slice(0, 200), count: (prev?.count || 0) + 1, lastAt: Date.now() });
+	while (loopbackRefusals.size > 20) loopbackRefusals.delete(loopbackRefusals.keys().next().value);
+}
+
+const LOOPBACK_REFUSAL_RE = /loopback|localhost only|local only|仅限本机|只允许本机/i;
+
+/** 设置页：GET 读配置与最近被拒接口；POST 保存（须本站页面发起） */
+async function handleLoopback(req, res, user) {
+	const json = (status, body) => {
+		res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+		res.end(JSON.stringify(body));
+	};
+	const snapshot = () => ({
+		...loopbackConfig,
+		refusals: [...loopbackRefusals.values()].reverse(),
+		reserved: LOOPBACK_RESERVED,
+	});
+	if (req.method === "GET") return json(200, snapshot());
+	if (req.method !== "POST") return json(405, { error: "method_not_allowed" });
+	if (!loopbackSameOrigin(req) || req.headers.origin === void 0) return json(403, { error: "cross_origin" });
+	let body;
+	try {
+		body = JSON.parse(await readBody(req, 64 * 1024));
+	} catch {
+		return json(400, { error: "bad_request" });
+	}
+	const checked = sanitizeLoopbackConfig(body);
+	if (checked.error) return json(400, checked);
+	writeFileAtomic(loopbackConfigPath(), JSON.stringify(checked.value, null, 2) + "\n");
+	loopbackConfig = checked.value;
+	log(`loopback plugins ${loopbackConfig.enabled ? "ON" : "off"} by ${user}: ${loopbackConfig.entries.map((e) => e.prefixes.join(",")).join(" | ") || "(none)"}`);
+	return json(200, snapshot());
+}
+
+//#endregion
+
 //#region WebSocket upgrade 透传
 
 function handleUpgrade(req, socket, head) {
@@ -1242,11 +1396,21 @@ function handleUpgrade(req, socket, head) {
 		return;
 	}
 	const authority = requestAuthority(req.headers);
+	// 已放行的「仅限本机」插件（如 SSH 终端走 WebSocket）：同 proxyHttp，确认来源后改写成本机请求
+	const loopbackRewrite = loopbackMatch((req.url || "/").split("?")[0]) && origin !== void 0 && loopbackSameOrigin(req);
 	const upstream = net.connect(DSH_PORT, DSH_HOST, () => {
-		const cookie = upstreamCookieHeader(req.headers.cookie, authority);
+		const cookie = upstreamCookieHeader(req.headers.cookie, loopbackRewrite ? LOOPBACK_AUTHORITY : authority);
 		const lines = [`${req.method} ${sanitizedPath(req.url || "/")} HTTP/1.1`];
 		for (const [key, value] of Object.entries(req.headers)) {
 			if (key === "cookie") continue;
+			if (loopbackRewrite && key === "host") {
+				lines.push(`host: ${LOOPBACK_AUTHORITY}`);
+				continue;
+			}
+			if (loopbackRewrite && key === "origin") {
+				lines.push(`origin: http://${LOOPBACK_AUTHORITY}`);
+				continue;
+			}
 			if (STRIP_FORWARDING && FORWARDING_HEADERS.has(key)) continue;
 			if (Array.isArray(value)) for (const v of value) lines.push(`${key}: ${v}`);
 			else lines.push(`${key}: ${value}`);
@@ -2367,6 +2531,7 @@ function main() {
 				if (pathname === "/gate/update") return handleUpdate(req, res, user);
 				if (pathname === "/gate/password") return handlePassword(req, res, user);
 				if (pathname === "/gate/domain") return handleDomain(req, res, user);
+				if (pathname === "/gate/loopback") return handleLoopback(req, res, user);
 				if (pathname.startsWith(MARKET_PREFIX) && !marketRequestSameOrigin(req)) {
 					sendText(res, 403, "cross-origin market request refused by gate");
 					return;
@@ -2386,6 +2551,7 @@ function main() {
 		log(`listening on http://${GATE_HOST}:${GATE_PORT} (trusted host: ${dshTrustedHost})`);
 	});
 
+	loadLoopbackConfig();
 	spawnDshWithPreflight();
 
 	// DSH 新版本检测：启动 1 分钟后查一次，之后每 6 小时一次
