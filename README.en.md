@@ -257,6 +257,12 @@ Both DSH and the gateway bind to 127.0.0.1 only, the user's browser never sees D
 
 ---
 
+## Contributors
+
+Thanks to everyone who reports problems and helps track them down:
+
+- [@chipchipss](https://github.com/chipchipss): found that forwarding headers from a Cloudflare Tunnel in front of the gateway were not recognized ([#3](https://github.com/AIcivilization/dsh-vps/issues/3))
+
 ## License
 
 [MIT](LICENSE)

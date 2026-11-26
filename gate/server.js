@@ -129,7 +129,16 @@ const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 // 就认定回环对端是代理而非用户本人并 403。gate 是本机可信代理，转发前剥掉这些头。
 // 设 GATE_STRIP_FORWARDING=0 可关闭剥离。
 const STRIP_FORWARDING = process.env.GATE_STRIP_FORWARDING !== "0";
-const FORWARDING_HEADERS = new Set(["forwarded", "x-forwarded-for", "x-real-ip"]);
+// 前面还可能是 Cloudflare 隧道（cloudflared 直连 gate，不经 Caddy）等别的代理，它们用自己的头报客户端地址
+const FORWARDING_HEADERS = new Set([
+	"forwarded",
+	"x-forwarded-for",
+	"x-real-ip",
+	"cf-connecting-ip",
+	"cf-connecting-ipv6",
+	"true-client-ip",
+	"x-client-ip",
+]);
 
 // dsh-market 的"立即重启"端点。gate 必须接管它：让 dsh-market 自己重启会
 // 在 gate 之外拉起一个新的 DSH 进程，抢占 3080 端口，gate 的子进程随后
@@ -809,9 +818,15 @@ function readBody(req, limit) {
 
 //#region HTTP 处理
 
+/**
+ * 登录限流与日志用的客户端地址。经 Caddy 时用 X-Forwarded-For（Caddy 用真实对端覆盖它，
+ * 客户端伪造不了）；Cloudflare 隧道直连 gate 时没有它，就用 cloudflared 填的 CF-Connecting-IP。
+ * 顺序不能反：经 Caddy 的请求里 CF-Connecting-IP 是客户端随便写的。
+ */
 function clientIp(req) {
 	const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
-	return fwd || req.socket.remoteAddress || "unknown";
+	const cf = String(req.headers["cf-connecting-ip"] || req.headers["cf-connecting-ipv6"] || "").trim();
+	return fwd || cf || req.socket.remoteAddress || "unknown";
 }
 
 async function handleLogin(req, res) {
@@ -870,14 +885,14 @@ function handleLogout(req, res) {
 
 /**
  * 本机直连的请求：dsh-vps CLI、install.sh 的健康检查都走这条路。
- * 只看对端地址不够——公网请求经 Caddy 转发过来，对端同样是 127.0.0.1。
- * Caddy 转发时一定带 X-Forwarded-For（站点块里显式设置），本机直连不会带。
+ * 只看对端地址不够——公网请求经 Caddy 或 Cloudflare 隧道转发过来，对端同样是 127.0.0.1。
+ * 代理转发时一定会带转发头（Caddy 必带 X-Forwarded-For，cloudflared 必带 CF-Connecting-IP），本机直连不会带。
  */
 function isLoopbackRequest(req) {
 	const ip = req.socket.remoteAddress || "";
 	if (ip !== "127.0.0.1" && ip !== "::1" && ip !== "::ffff:127.0.0.1") return false;
-	const h = req.headers;
-	return h["x-forwarded-for"] === void 0 && h["x-forwarded-host"] === void 0 && h["x-forwarded-proto"] === void 0 && h.forwarded === void 0 && h.via === void 0;
+	// 任何代理留下的痕迹（Caddy 的 X-Forwarded-*、Cloudflare 隧道的 CF-*、Via）都说明不是本机直连
+	return !Object.keys(req.headers).some((k) => FORWARDING_HEADERS.has(k) || k.startsWith("x-forwarded-") || k.startsWith("cf-") || k === "via");
 }
 
 function handleSelfcheckGuarded(req, res) {

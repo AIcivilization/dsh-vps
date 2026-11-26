@@ -267,6 +267,12 @@ DSH 与网关均只绑 127.0.0.1，用户浏览器接触不到 DSH 的会话 Coo
 
 ---
 
+## 贡献者
+
+感谢每一位提出问题、帮忙排查的人：
+
+- [@chipchipss](https://github.com/chipchipss)：发现 Cloudflare 隧道直连网关时转发头未被识别（[#3](https://github.com/AIcivilization/dsh-vps/issues/3)）
+
 ## 许可
 
 [MIT](LICENSE)
